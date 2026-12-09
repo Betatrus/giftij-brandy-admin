@@ -224,6 +224,26 @@ export function renderTransactionalEmail(eventType: EmailEventType, value: unkno
       detailHtml = `${summaryCard(`${orderNumberRow}${payload.refundAmount !== null && payload.refundAmount !== undefined ? `<tr><td style="padding:8px 0;color:${MUTED};font-size:14px">Refund amount</td><td align="right" style="padding:8px 0;color:${INK};font-size:15px;font-weight:600">${escapeHtml(money(payload.refundAmount))}</td></tr>` : ""}`)}${payload.productName ? `<p style="color:${MUTED};font-size:14px">Item: ${escapeHtml(str(payload.productName))} × ${Number(payload.quantityReturned) || 1}</p>` : ""}`;
       detailText = `Order number: ${orderNumber}\n${payload.refundAmount !== null && payload.refundAmount !== undefined ? `Refund amount: ${money(payload.refundAmount)}\n` : ""}${payload.productName ? `Item: ${str(payload.productName)} × ${Number(payload.quantityReturned) || 1}\n` : ""}`;
       break;
+    case "REFUND_ADMIN_ALERT": {
+      const eventLabel = str(payload.eventLabel);
+      const customerName = str(payload.customerName, "Customer");
+      const refundReference = str(payload.refundReference);
+      const eventDate = dateLabel(payload.eventDate);
+      const detailsUrl = str(payload.detailsUrl);
+      const isAttention = eventLabel === "NEEDS_ATTENTION";
+      const isProcessed = eventLabel === "PROCESSED";
+      subject = isAttention ? `Bank details required — refund for order ${orderNumber}`
+        : isProcessed ? `Refund processed — order ${orderNumber}` : `Refund failed — order ${orderNumber}`;
+      heading = isAttention ? "Refund needs customer bank details" : isProcessed ? "Refund processed" : "Refund failed";
+      intro = isAttention
+        ? "Paystack cannot continue this refund until the customer’s bank details are provided and confirmed by an authorised Super Admin."
+        : isProcessed ? "Paystack confirmed this refund as processed. The linked revenue and inventory adjustments have been recorded."
+          : "Paystack reported that this refund failed. Review its details and follow the recovery process.";
+      const rows = `${orderNumberRow}<tr><td style="padding:8px 0;color:${MUTED};font-size:14px">Customer</td><td align="right" style="padding:8px 0;color:${INK};font-size:14px">${escapeHtml(customerName)}</td></tr><tr><td style="padding:8px 0;color:${MUTED};font-size:14px">Refund amount</td><td align="right" style="padding:8px 0;color:${INK};font-size:14px;font-weight:600">${escapeHtml(money(payload.refundAmount))}</td></tr><tr><td style="padding:8px 0;color:${MUTED};font-size:14px">Refund reference</td><td align="right" style="padding:8px 0;color:${INK};font-size:14px">${escapeHtml(refundReference)}</td></tr><tr><td style="padding:8px 0;color:${MUTED};font-size:14px">Date</td><td align="right" style="padding:8px 0;color:${INK};font-size:14px">${escapeHtml(eventDate)}</td></tr>`;
+      detailHtml = `${summaryCard(rows)}${detailsUrl.startsWith("https://") ? `<p><a href="${escapeHtml(detailsUrl)}" style="color:#6f5a35">Open refund details</a></p>` : ""}`;
+      detailText = `Order number: ${orderNumber}\nCustomer: ${customerName}\nRefund amount: ${money(payload.refundAmount)}\nRefund reference: ${refundReference}\nDate: ${eventDate}\n${detailsUrl.startsWith("https://") ? `Refund details: ${detailsUrl}\n` : ""}`;
+      break;
+    }
   }
 
   const logo = safeLogoUrl

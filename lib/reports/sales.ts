@@ -147,7 +147,8 @@ export async function getUnifiedSalesLines(filters: ReportFiltersInput): Promise
         order: { select: { id: true, createdAt: true, customerId: true, customer: { select: { name: true } } } },
         product: { select: { id: true, name: true, categories: { select: { name: true } } } },
         variant: { select: { id: true, value: true } },
-        customerReturns: { select: { id: true, quantity: true, restockQuantity: true, refundStatus: true, refundAmount: true, businessDate: true, note: true } },
+        customerReturns: { select: { id: true, quantity: true, restockQuantity: true, refundStatus: true, refundAmount: true, businessDate: true, note: true,
+          refundAllocations: { where: { refund: { status: "PROCESSED" } }, select: { quantity: true, amountKobo: true, refund: { select: { completedAt: true } } } } } },
       },
     });
 
@@ -155,15 +156,17 @@ export async function getUnifiedSalesLines(filters: ReportFiltersInput): Promise
       const unitPrice = Number(item.unitPrice); // real historical price, always present
       const returns = item.customerReturns;
       const returnedQuantity = returns.reduce((sum, entry) => sum + entry.quantity, 0);
-      const completedReturnedQuantity = returns.reduce((sum, entry) => sum + (entry.refundStatus === "COMPLETED" ? entry.quantity : 0), 0);
+      const completedReturnedQuantity = returns.reduce((sum, entry) => sum + entry.refundAllocations.reduce((allocationSum, allocation) => allocationSum + allocation.quantity, 0), 0)
+        + returns.filter((entry) => entry.refundStatus === "COMPLETED" && !entry.refundAllocations.length).reduce((sum, entry) => sum + entry.quantity, 0);
       const pendingCount = returns.filter((entry) => entry.refundStatus === "PENDING").length;
-      const completedCount = returns.filter((entry) => entry.refundStatus === "COMPLETED").length;
+      const completedCount = returns.filter((entry) => entry.refundStatus === "COMPLETED" || entry.refundAllocations.length > 0).length;
       const refundStatus: SalesLine["refundStatus"] = returns.length === 0 ? "NOT_RETURNED"
         : pendingCount > 0 && completedCount > 0 ? "PARTIAL"
         : pendingCount > 0 ? "PENDING"
         : completedCount > 0 ? "COMPLETED" : "RETURN_RECORDED";
-      const completedReturns = returns.filter((entry) => entry.refundStatus === "COMPLETED");
-      const refundDate = completedReturns.length ? completedReturns.reduce((latest, entry) => entry.businessDate > latest ? entry.businessDate : latest, completedReturns[0].businessDate) : null;
+      const completedReturns = returns.filter((entry) => entry.refundStatus === "COMPLETED" || entry.refundAllocations.length > 0);
+      const refundDates = completedReturns.flatMap((entry) => entry.refundAllocations.map((allocation) => allocation.refund.completedAt).filter((date): date is Date => date !== null));
+      const refundDate = refundDates.length ? refundDates.reduce((latest, entry) => entry > latest ? entry : latest, refundDates[0]) : completedReturns.length ? completedReturns[0].businessDate : null;
       onlineLines.push({
         id: `online-${item.id}`,
         date: item.order.createdAt,
@@ -177,11 +180,13 @@ export async function getUnifiedSalesLines(filters: ReportFiltersInput): Promise
         soldQuantity: item.quantity,
         returnedQuantity,
         completedReturnedQuantity,
-        returnedSalesValue: unitPrice * completedReturnedQuantity,
-        actualRefundAmount: completedReturns.reduce((sum, entry) => sum + Number(entry.refundAmount ?? 0), 0),
+        returnedSalesValue: returns.reduce((sum, entry) => sum + entry.refundAllocations.reduce((allocationSum, allocation) => allocationSum + allocation.amountKobo / 100, 0), 0)
+          + returns.filter((entry) => entry.refundStatus === "COMPLETED" && !entry.refundAllocations.length).reduce((sum, entry) => sum + Number(entry.refundAmount ?? 0), 0),
+        actualRefundAmount: returns.reduce((sum, entry) => sum + entry.refundAllocations.reduce((allocationSum, allocation) => allocationSum + allocation.amountKobo / 100, 0), 0)
+          + returns.filter((entry) => entry.refundStatus === "COMPLETED" && !entry.refundAllocations.length).reduce((sum, entry) => sum + Number(entry.refundAmount ?? 0), 0),
         refundStatus,
         refundDate,
-        returnDetails: returns.map((entry) => ({ id: entry.id, quantity: entry.quantity, restockQuantity: entry.restockQuantity, refundStatus: entry.refundStatus, refundAmount: entry.refundAmount === null ? null : Number(entry.refundAmount), businessDate: entry.businessDate, note: entry.note })),
+        returnDetails: returns.map((entry) => ({ id: entry.id, quantity: entry.quantity, restockQuantity: entry.restockQuantity, refundStatus: entry.refundAllocations.length > 0 ? "COMPLETED" : entry.refundStatus, refundAmount: entry.refundAllocations.length > 0 ? entry.refundAllocations.reduce((sum, allocation) => sum + allocation.amountKobo / 100, 0) : entry.refundAmount === null ? null : Number(entry.refundAmount), businessDate: entry.businessDate, note: entry.note })),
         unitPrice,
         revenue: unitPrice * (item.quantity - completedReturnedQuantity),
         revenueKnown: true,

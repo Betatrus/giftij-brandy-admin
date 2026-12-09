@@ -510,10 +510,11 @@ export async function getAnalyticsOverview(
       businessDate: { gte: from, lte: to },
       ...(parsed.categoryId ? { orderItem: { product: { categories: { some: { id: parsed.categoryId } } } } } : {}),
     },
-    select: { quantity: true, restockQuantity: true, refundAmount: true, refundStatus: true },
+    select: { quantity: true, restockQuantity: true, refundAmount: true, refundStatus: true,
+      refundAllocations: { where: { refund: { status: "PROCESSED" } }, select: { amountKobo: true } } },
   });
-  const completedRefunds = returnRecords.filter((item) => item.refundStatus === "COMPLETED");
-  const pendingRefunds = returnRecords.filter((item) => item.refundStatus === "PENDING");
+  const completedRefunds = returnRecords.filter((item) => item.refundStatus === "COMPLETED" || item.refundAllocations.length > 0);
+  const pendingRefunds = returnRecords.filter((item) => item.refundStatus === "PENDING" && item.refundAllocations.length === 0);
   const returnMetrics = {
     recordCount: returnRecords.length,
     unitsReturned: returnRecords.reduce((sum, item) => sum + item.quantity, 0),
@@ -521,7 +522,9 @@ export async function getAnalyticsOverview(
     completedRefundCount: completedRefunds.length,
     pendingRefundCount: pendingRefunds.length,
     completedRefundAmount: canSeeFinancials
-      ? completedRefunds.reduce((sum, item) => sum + Number(item.refundAmount ?? 0), 0)
+      ? completedRefunds.reduce((sum, item) => sum + (item.refundAllocations.length
+        ? item.refundAllocations.reduce((allocationSum, allocation) => allocationSum + allocation.amountKobo / 100, 0)
+        : Number(item.refundAmount ?? 0)), 0)
       : null,
     pendingRefundAmount: canSeeFinancials
       ? pendingRefunds.reduce((sum, item) => sum + Number(item.refundAmount ?? 0), 0)

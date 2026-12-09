@@ -13,6 +13,7 @@ const INVENTORY_NOTIFICATION_ACTIONS = [
 ] as const;
 
 const ORDER_REMINDER_DAYS = 6;
+const REFUND_NOTIFICATION_ACTIONS = ["REFUND_NEEDS_ATTENTION", "REFUND_RETRY_PROCESSED", "REFUND_RETRY_FAILED"] as const;
 
 function metadataRecord(
   metadata: unknown,
@@ -93,6 +94,8 @@ export async function getAdminNotifications() {
     processingOrders,
     inventoryActivity,
     inventoryCount,
+    refundActivity,
+    refundCount,
   ] = await Promise.all([
     canReadOrders
       ? prisma.order.findMany({
@@ -204,6 +207,19 @@ export async function getAdminNotifications() {
               gte: since24Hours,
             },
           },
+        })
+      : Promise.resolve(0),
+
+    isSuperAdmin
+      ? prisma.activityLog.findMany({
+          where: { action: { in: [...REFUND_NOTIFICATION_ACTIONS] }, createdAt: { gte: since24Hours } },
+          orderBy: { createdAt: "desc" }, take: 10,
+        })
+      : Promise.resolve([]),
+
+    isSuperAdmin
+      ? prisma.activityLog.count({
+          where: { action: { in: [...REFUND_NOTIFICATION_ACTIONS] }, createdAt: { gte: since24Hours } },
         })
       : Promise.resolve(0),
   ]);
@@ -369,11 +385,25 @@ export async function getAdminNotifications() {
       },
     );
 
+  const refundNotifications = refundActivity.map((entry) => {
+    const metadata = metadataRecord(entry.metadata);
+    return {
+      id: entry.id,
+      action: entry.action,
+      orderId: stringValue(metadata.orderId),
+      orderNumber: stringValue(metadata.orderNumber) ?? "Order",
+      customerName: stringValue(metadata.customerName) ?? "Customer",
+      amountKobo: numberValue(metadata.amountKobo),
+      createdAt: entry.createdAt,
+    };
+  });
+
   return {
     count:
       newOrders.length +
       orderReminders.length +
-      inventoryCount,
+      inventoryCount +
+      refundCount,
 
     orderCount:
       newOrders.length,
@@ -382,6 +412,8 @@ export async function getAdminNotifications() {
       orderReminders.length,
 
     inventoryCount,
+
+    refundCount,
 
     orders:
       newOrders.slice(0, 10),
@@ -393,5 +425,6 @@ export async function getAdminNotifications() {
       ),
 
     inventory,
+    refundNotifications,
   };
 }

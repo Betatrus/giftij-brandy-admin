@@ -55,6 +55,11 @@ type InventoryNotification = {
   actorName: string;
 };
 
+type RefundNotification = {
+  id: string; action: string; orderId: string | null; orderNumber: string;
+  customerName: string; amountKobo: number | null; createdAt: string | Date;
+};
+
 function activityTitle(
   action: string,
 ) {
@@ -131,6 +136,8 @@ export function NotificationBell() {
     InventoryNotification[]
   >([]);
 
+  const [refundNotifications, setRefundNotifications] = useState<RefundNotification[]>([]);
+
   const containerRef =
     useRef<HTMLDivElement>(
       null,
@@ -154,6 +161,7 @@ export function NotificationBell() {
       setInventory(
         res.inventory as unknown as InventoryNotification[],
       );
+      setRefundNotifications(res.refundNotifications as unknown as RefundNotification[]);
     } catch {
       // Notifications must never
       // block normal admin usage.
@@ -202,7 +210,8 @@ export function NotificationBell() {
   const isEmpty =
     orders.length === 0 &&
     orderReminders.length === 0 &&
-    inventory.length === 0;
+    inventory.length === 0 &&
+    refundNotifications.length === 0;
 
   return (
     <div
@@ -243,7 +252,7 @@ export function NotificationBell() {
             </p>
 
             <p className="font-body text-[11px] text-ink/40 mt-0.5">
-              Orders, reminders and recent inventory activity
+              Orders, refunds, reminders and recent inventory activity
             </p>
           </div>
 
@@ -354,6 +363,16 @@ export function NotificationBell() {
                   )}
                 </div>
               )}
+
+              {refundNotifications.length > 0 && <div>
+                <p className="px-4 pt-3 pb-1 font-body text-[10px] uppercase tracking-wider text-orange-700">Refund updates</p>
+                {refundNotifications.map((item) => {
+                  const title = item.action === "REFUND_NEEDS_ATTENTION" ? "Bank details required for refund"
+                    : item.action === "REFUND_RETRY_PROCESSED" ? "Retried refund processed" : "Retried refund failed";
+                  const content = <><p className="font-body text-sm font-medium text-ink">{title}</p><p className="font-body text-xs text-ink/60 mt-0.5">{item.orderNumber} · {item.customerName}</p>{item.amountKobo !== null && <p className="font-body text-[11px] text-ink/50 mt-1">₦{(item.amountKobo / 100).toLocaleString("en-NG", { minimumFractionDigits: 2 })}</p>}</>;
+                  return item.orderId ? <Link key={item.id} href={`/admin/orders/${item.orderId}`} onClick={() => setOpen(false)} className="block px-4 py-3 border-b border-cream bg-orange-50/40 hover:bg-orange-50">{content}</Link> : <div key={item.id} className="px-4 py-3 border-b border-cream">{content}</div>;
+                })}
+              </div>}
 
               {inventory.length >
                 0 && (

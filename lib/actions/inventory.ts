@@ -232,6 +232,9 @@ export async function recordCustomerReturn(input: RecordCustomerReturnInput) {
   if (!hasPermission(session.user.role, "inventory:write")) throw new Error("FORBIDDEN: you do not have permission to record customer returns");
   const parsed = recordCustomerReturnSchema.parse(input);
   const canRecordRefundAmount = canViewFinancials(session.user.role);
+  if (parsed.refundStatus === "PENDING" && parsed.restockQuantity !== parsed.quantity) {
+    throw new Error("Paystack refunds require every returned unit to be inspected in good condition before the refund is requested.");
+  }
   if (!canRecordRefundAmount && parsed.refundAmount !== undefined) {
     throw new Error("FORBIDDEN: refund amounts are restricted to Super Admin.");
   }
@@ -262,7 +265,8 @@ export async function recordCustomerReturn(input: RecordCustomerReturnInput) {
     const remaining = item.quantity - (previous._sum.quantity ?? 0);
     if (parsed.quantity > remaining) throw new Error(`Only ${remaining} unit(s) remain eligible for return on this order item.`);
 
-    if (parsed.restockQuantity > 0) {
+    const restockAfterPaystack = parsed.refundStatus === "PENDING";
+    if (parsed.restockQuantity > 0 && !restockAfterPaystack) {
       if (item.variantId) {
         const locked = await tx.$queryRaw<Array<{ id: string }>>`
           SELECT "id" FROM "ProductVariant" WHERE "id" = ${item.variantId} FOR UPDATE
@@ -297,6 +301,7 @@ export async function recordCustomerReturn(input: RecordCustomerReturnInput) {
       data: { orderId: item.orderId, orderItemId: item.id, quantity: parsed.quantity,
         restockQuantity: parsed.restockQuantity, refundAmount: parsed.refundAmount,
         refundStatus: parsed.refundStatus,
+        restockOnRefund: restockAfterPaystack,
         businessDate, note: parsed.note?.trim() || null, processedById: session.user.id },
     });
     await tx.customerEvent.create({
@@ -369,7 +374,7 @@ export async function completeCustomerRefund(returnId: string) {
   }
   if (typeof returnId !== "string" || returnId.trim().length === 0) throw new Error("A valid return record is required.");
   const id = returnId.trim();
-  const result = await prisma.$transaction(async (tx) => {
+  await prisma.$transaction(async (tx) => {
     const updated = await tx.customerReturn.updateMany({
       where: { id, refundStatus: "PENDING" },
       data: { refundStatus: "COMPLETED" },
@@ -384,6 +389,9 @@ export async function completeCustomerRefund(returnId: string) {
         orderItem: { select: { product: { select: { name: true } } } },
       },
     });
+    if (record.restockOnRefund) {
+      throw new Error("This return is linked to a Paystack refund. Only a verified refund.processed event can complete it and restore stock.");
+    }
     await tx.activityLog.create({
       data: {
         userId: session.user.id,

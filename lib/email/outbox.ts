@@ -48,6 +48,39 @@ export async function enqueueOrderEmail(tx: Prisma.TransactionClient, eventType:
   });
 }
 
+export async function enqueueRefundAdminAlert(tx: Prisma.TransactionClient, input: {
+  eventKey: string; eventLabel: "NEEDS_ATTENTION" | "PROCESSED" | "FAILED"; refundId: string;
+}): Promise<void> {
+  const refund = await tx.refund.findUniqueOrThrow({
+    where: { id: input.refundId },
+    select: {
+      reference: true, amountKobo: true, orderId: true, createdAt: true,
+      order: { select: { orderNumber: true, customer: { select: { name: true } } } },
+    },
+  });
+  const admins = await tx.user.findMany({ where: { role: "SUPER_ADMIN", isActive: true }, select: { id: true, name: true, email: true } });
+  const deploymentHost = process.env.AUTH_URL || process.env.NEXTAUTH_URL ||
+    (process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : "");
+  const detailsUrl = deploymentHost ? `${deploymentHost.replace(/\/$/, "")}/admin/orders/${refund.orderId}` : `/admin/orders/${refund.orderId}`;
+  for (const admin of admins) {
+    await enqueueEmail(tx, {
+      eventKey: `${input.eventKey}:${admin.id}`,
+      eventType: "REFUND_ADMIN_ALERT",
+      recipientEmail: admin.email,
+      recipientName: admin.name,
+      payload: {
+        eventLabel: input.eventLabel,
+        orderNumber: refund.order.orderNumber,
+        customerName: refund.order.customer.name,
+        refundAmount: refund.amountKobo / 100,
+        refundReference: refund.reference,
+        eventDate: new Date().toISOString(),
+        detailsUrl,
+      } as Prisma.InputJsonValue,
+    });
+  }
+}
+
 const CUSTOMER_SERVICE_EMAIL = "jacobsgift3@gmail.com";
 
 /** Keep this estimate identical to the checkout fee estimate. It is display-only

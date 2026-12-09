@@ -28,6 +28,7 @@ enum EmailEventType {
   ORDER_REFUNDED
   RESERVATION_CREATED
   CUSTOMER_SERVICE_PAYMENT_RECEIVED
+  REFUND_ADMIN_ALERT
 }
 
 enum EmailOutboxStatus {
@@ -74,6 +75,7 @@ model User {
   customerReturns CustomerReturn[]
   initiatedRefunds Refund[] @relation("RefundInitiator")
   approvedRefunds  Refund[] @relation("RefundApprover")
+  revenueAdjustments RevenueAdjustment[]
   inventoryLogsPerformed        InventoryLog[]
   variantInventoryLogsPerformed VariantInventoryLog[]
   assignedEnquiries  Enquiry[]   @relation("EnquiryAssignee")
@@ -374,6 +376,10 @@ model InventoryLog {
   reason        String?
   performedById String?
   performedBy   User?           @relation(fields: [performedById], references: [id])
+  refundId      String?
+  refund        Refund?         @relation("RefundInventoryLog", fields: [refundId], references: [id], onDelete: Restrict)
+  orderId       String?
+  order         Order?          @relation("OrderInventoryLog", fields: [orderId], references: [id], onDelete: Restrict)
   createdAt     DateTime        @default(now())
 
   @@index([inventoryId])
@@ -389,6 +395,10 @@ model VariantInventoryLog {
   reason        String?
   performedById String?
   performedBy   User?           @relation(fields: [performedById], references: [id])
+  refundId      String?
+  refund        Refund?         @relation("RefundVariantInventoryLog", fields: [refundId], references: [id], onDelete: Restrict)
+  orderId       String?
+  order         Order?          @relation("OrderVariantInventoryLog", fields: [orderId], references: [id], onDelete: Restrict)
   createdAt     DateTime        @default(now())
 
   @@index([variantId])
@@ -426,6 +436,9 @@ model Order {
   items           OrderItem[]
   customerReturns CustomerReturn[]
   refunds         Refund[]
+  revenueAdjustments RevenueAdjustment[]
+  refundInventoryLogs InventoryLog[] @relation("OrderInventoryLog")
+  refundVariantInventoryLogs VariantInventoryLog[] @relation("OrderVariantInventoryLog")
   status          OrderStatus @default(PENDING)
   stockUnavailable Boolean    @default(false)
   cancellationReviewStatus CancellationReviewStatus @default(NONE)
@@ -476,12 +489,49 @@ model Refund {
   submittedAt                DateTime?
   lastReconciledAt           DateTime?
   completedAt                DateTime?
+  customerDetailsRetryAt      DateTime?
+  needsAttentionCount         Int          @default(0)
   createdAt                  DateTime     @default(now())
   updatedAt                  DateTime     @updatedAt
+  returnAllocations          RefundReturnAllocation[]
+  revenueAdjustment          RevenueAdjustment?
+  inventoryLogs              InventoryLog[] @relation("RefundInventoryLog")
+  variantInventoryLogs       VariantInventoryLog[] @relation("RefundVariantInventoryLog")
 
   @@index([orderId, status])
   @@index([transactionReference])
   @@index([status, updatedAt])
+}
+
+model RefundReturnAllocation {
+  id                  String        @id @default(cuid())
+  refundId            String
+  refund              Refund        @relation(fields: [refundId], references: [id], onDelete: Restrict)
+  customerReturnId    String
+  customerReturn      CustomerReturn @relation(fields: [customerReturnId], references: [id], onDelete: Restrict)
+  quantity            Int
+  amountKobo          Int
+  restoredAt          DateTime?
+  createdAt           DateTime      @default(now())
+
+  @@unique([refundId, customerReturnId])
+  @@index([customerReturnId])
+}
+
+model RevenueAdjustment {
+  id          String   @id @default(cuid())
+  refundId    String   @unique
+  refund      Refund   @relation(fields: [refundId], references: [id], onDelete: Restrict)
+  orderId     String
+  order       Order    @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  amountKobo  Int
+  reference   String
+  reason      String   @db.Text
+  actorId     String
+  actor       User     @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  createdAt   DateTime @default(now())
+
+  @@index([orderId, createdAt])
 }
 
 model OrderNumberCounter {
@@ -517,11 +567,13 @@ model CustomerReturn {
   restockQuantity Int       @default(0)
   refundAmount    Decimal?  @db.Decimal(12, 2)
   refundStatus    CustomerRefundStatus @default(NOT_REQUIRED)
+  restockOnRefund Boolean   @default(false)
   businessDate    DateTime  @db.Date
   note            String?   @db.Text
   processedById   String
   processedBy     User      @relation(fields: [processedById], references: [id], onDelete: Restrict)
   createdAt       DateTime  @default(now())
+  refundAllocations RefundReturnAllocation[]
 
   @@index([orderId])
   @@index([orderItemId])

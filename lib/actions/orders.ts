@@ -299,7 +299,7 @@ export async function getOrder(id: string) {
             },
           },
           customerReturns: {
-            where: { refundStatus: "COMPLETED" as const, refundAmount: { not: null } },
+            where: { refundStatus: "COMPLETED" as const, refundAmount: { not: null }, restockOnRefund: false },
             select: { id: true, refundAmount: true, createdAt: true, note: true },
           },
         } : {}),

@@ -4,7 +4,7 @@ import type { RefundStatus } from "@prisma/client";
 const PAYSTACK_API = "https://api.paystack.co";
 
 type PaystackRefundData = {
-  id?: number;
+  id?: number | string;
   reference?: string;
   status?: string;
   amount?: number;
@@ -16,8 +16,10 @@ type PaystackRefundData = {
 type PaystackRefundPayload = {
   status?: boolean;
   message?: string;
-  data?: PaystackRefundData | PaystackRefundData[];
+  data?: PaystackRefundData | PaystackRefundData[] | Record<string, unknown>;
 };
+
+export type PaystackBank = { id: string; name: string; code: string; currency: string };
 
 export class PaystackRefundRejectedError extends Error {
   constructor(message: string) { super(message); this.name = "PaystackRefundRejectedError"; }
@@ -120,5 +122,48 @@ export async function fetchPaystackRefundByReference(reference: string): Promise
   }
   const match = payload.data.find((item) => item.reference?.toLowerCase() === reference.toLowerCase());
   return match ? normalize(match) : null;
+}
+
+export async function listPaystackNigerianBanks(): Promise<PaystackBank[]> {
+  const params = new URLSearchParams({ country: "nigeria", currency: "NGN", perPage: "100", page: "1" });
+  const { response, payload } = await paystackRequest(`/bank?${params}`, { method: "GET" });
+  const rows = payload?.data;
+  if (!response.ok || payload?.status !== true || !Array.isArray(rows)) {
+    throw new Error("Paystack bank list is temporarily unavailable. Please try again.");
+  }
+  return rows.flatMap((row) => {
+    if (!row || typeof row !== "object") return [];
+    const bank = row as Record<string, unknown>;
+    const id = bank.id === undefined ? "" : String(bank.id);
+    if (!/^\d{1,20}$/.test(id) || typeof bank.name !== "string" || typeof bank.code !== "string") return [];
+    return [{ id, name: bank.name, code: bank.code, currency: typeof bank.currency === "string" ? bank.currency : "NGN" }];
+  });
+}
+
+export async function resolvePaystackBankAccount(accountNumber: string, bankCode: string): Promise<{ accountName: string }> {
+  const params = new URLSearchParams({ account_number: accountNumber, bank_code: bankCode });
+  const { response, payload } = await paystackRequest(`/bank/resolve?${params}`, { method: "GET" });
+  const data = payload?.data && !Array.isArray(payload.data) ? payload.data as Record<string, unknown> : undefined;
+  if (!response.ok || payload?.status !== true || !data || typeof data.account_name !== "string" || !data.account_name.trim()) {
+    throw new Error("Paystack could not resolve that account. Check the bank and account number.");
+  }
+  return { accountName: data.account_name.trim() };
+}
+
+export async function retryPaystackRefundWithCustomerDetails(input: { refundId: string; accountNumber: string; bankId: string }) {
+  if (!/^\d{1,20}$/.test(input.refundId)) throw new Error("Paystack refund ID is invalid.");
+  const { response, payload } = await paystackRequest(`/refund/retry_with_customer_details/${encodeURIComponent(input.refundId)}`, {
+    method: "POST",
+    body: JSON.stringify({ refund_account_details: { currency: "NGN", account_number: input.accountNumber, bank_id: input.bankId } }),
+  });
+  if (!response.ok || payload?.status !== true || !payload.data || Array.isArray(payload.data) || typeof payload.data !== "object") {
+    throw new PaystackRefundRejectedError(`Paystack could not retry the refund (HTTP ${response.status}). Check the account details or reconcile the refund.`);
+  }
+  const data = payload.data as PaystackRefundData;
+  const normalized = normalize(data);
+  if (normalized.paystackRefundId !== input.refundId || normalized.status !== "PROCESSING") {
+    throw new Error("Paystack accepted the request but did not confirm a processing status. Reconcile this refund before retrying.");
+  }
+  return normalized;
 }
 

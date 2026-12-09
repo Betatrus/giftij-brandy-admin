@@ -1,13 +1,18 @@
 "use server";
 
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { revalidatePath } from "next/cache";
 import type { Prisma, RefundStatus } from "@prisma/client";
 import { auth } from "@/auth";
 import { prisma } from "@/lib/prisma";
 import { hasPermission } from "@/lib/permissions";
 import { getRemainingRefundableKobo, validateRefundAmount } from "@/lib/refunds/calculations";
+import { allocateRefundToReturnedUnits } from "@/lib/refunds/allocations";
+import { applyProcessedRefundAccounting } from "@/lib/refunds/processed-accounting";
+import { shouldApplyRefundStatusTransition } from "@/lib/refunds/status-transition";
 import { createPaystackRefund, fetchPaystackRefundByReference, PaystackRefundRejectedError, verifyOriginalTransaction } from "@/lib/paystack/refunds";
+import { enqueueRefundAdminAlert } from "@/lib/email/outbox";
+import { listPaystackNigerianBanks, resolvePaystackBankAccount, retryPaystackRefundWithCustomerDetails } from "@/lib/paystack/refunds";
 
 const REFUNDABLE_STATUSES: RefundStatus[] = [
   "PENDING_APPROVAL", "APPROVED", "PROCESSING", "REQUIRES_RECONCILIATION", "NEEDS_ATTENTION", "PROCESSED",
@@ -25,6 +30,91 @@ async function requireRefundPermission(permission: "refunds:request" | "refunds:
   return session.user;
 }
 
+async function requireSuperAdminRefundAccess() {
+  const session = await auth();
+  if (!session?.user?.id || session.user.role !== "SUPER_ADMIN") {
+    throw new Error("Only an authorised Super Admin can provide customer bank details for a refund.");
+  }
+  return session.user;
+}
+
+function validateBankAccountInput(accountNumber: string, bankId: string) {
+  if (typeof accountNumber !== "string" || !/^\d{10}$/.test(accountNumber)) throw new Error("Enter a valid 10-digit bank account number.");
+  if (typeof bankId !== "string" || !/^\d{1,20}$/.test(bankId)) throw new Error("Select a valid bank from Paystack's bank list.");
+}
+
+export async function getRefundBanks() {
+  await requireSuperAdminRefundAccess();
+  return listPaystackNigerianBanks();
+}
+
+export async function resolveRefundBankAccount(input: { refundId: string; accountNumber: string; bankId: string }) {
+  await requireSuperAdminRefundAccess();
+  validateBankAccountInput(input.accountNumber, input.bankId);
+  const refund = await prisma.refund.findUnique({ where: { id: input.refundId }, select: { status: true } });
+  if (!refund || refund.status !== "NEEDS_ATTENTION") throw new Error("Bank details can only be provided for a refund that needs attention.");
+  const banks = await listPaystackNigerianBanks();
+  const bank = banks.find((candidate) => candidate.id === input.bankId);
+  if (!bank) throw new Error("The selected bank is not a valid Paystack bank ID.");
+  return resolvePaystackBankAccount(input.accountNumber, bank.code);
+}
+
+export async function retryRefundWithCustomerDetails(input: {
+  refundId: string; accountNumber: string; bankId: string; resolvedAccountName: string; confirmed: boolean;
+}) {
+  const user = await requireSuperAdminRefundAccess();
+  validateBankAccountInput(input.accountNumber, input.bankId);
+  if (input.confirmed !== true || typeof input.resolvedAccountName !== "string" || !input.resolvedAccountName.trim()) {
+    throw new Error("Resolve and confirm the customer account name before submitting the retry.");
+  }
+  const banks = await listPaystackNigerianBanks();
+  const bank = banks.find((candidate) => candidate.id === input.bankId);
+  if (!bank) throw new Error("The selected bank is not a valid Paystack bank ID.");
+  const resolved = await resolvePaystackBankAccount(input.accountNumber, bank.code);
+  if (resolved.accountName.trim().toLocaleLowerCase() !== input.resolvedAccountName.trim().toLocaleLowerCase()) {
+    throw new Error("The resolved account name changed. Resolve the account again and review it before retrying.");
+  }
+
+  const refund = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT "id" FROM "Refund" WHERE "id" = ${input.refundId} FOR UPDATE`;
+    const current = await tx.refund.findUniqueOrThrow({ where: { id: input.refundId } });
+    if (current.status !== "NEEDS_ATTENTION") throw new Error("This refund is no longer waiting for bank details or a previous retry is still processing.");
+    if (!current.paystackRefundId || !/^\d{1,20}$/.test(current.paystackRefundId)) throw new Error("Paystack's refund ID is missing. Reconcile this refund before retrying.");
+    const submittedAt = new Date();
+    const changed = await tx.refund.updateMany({
+      where: { id: current.id, status: "NEEDS_ATTENTION" },
+      data: { status: "PROCESSING", customerDetailsRetryAt: submittedAt, lastReconciledAt: submittedAt, failureReason: null },
+    });
+    if (changed.count !== 1) throw new Error("A retry is already in progress. Check Paystack status before trying again.");
+    await writeAudit(tx, {
+      actorId: user.id, action: "REFUND_CUSTOMER_DETAILS_RETRY_SUBMITTED", refundId: current.id,
+      orderId: current.orderId, reference: current.reference, amountKobo: current.amountKobo,
+      status: "PROCESSING", context: { submittedAt: submittedAt.toISOString() },
+    });
+    return { id: current.id, orderId: current.orderId, paystackRefundId: current.paystackRefundId };
+  });
+
+  try {
+    const providerRefund = await retryPaystackRefundWithCustomerDetails({
+      refundId: refund.paystackRefundId, accountNumber: input.accountNumber, bankId: input.bankId,
+    });
+    await prisma.refund.updateMany({
+      where: { id: refund.id, status: "PROCESSING" },
+      data: { paystackRefundId: providerRefund.paystackRefundId ?? undefined, responseMetadata: { customerDetailsRetryStatus: "PROCESSING" }, lastReconciledAt: new Date() },
+    });
+    revalidatePath(`/admin/orders/${refund.orderId}`);
+    return { status: "PROCESSING" as const };
+  } catch (error) {
+    if (error instanceof PaystackRefundRejectedError) {
+      await applyProviderResult(refund.id, { status: "NEEDS_ATTENTION", failureReason: error.message }, user.id);
+      throw error;
+    }
+    // Unknown network outcome: leave the refund in PROCESSING to prevent a duplicate retry.
+    revalidatePath(`/admin/orders/${refund.orderId}`);
+    throw new Error("Paystack's response is uncertain. The retry remains locked while you check the refund status.");
+  }
+}
+
 function parseNairaAmount(value: string): number {
   const normalized = value.trim().replaceAll(",", "");
   if (!/^\d+(?:\.\d{1,2})?$/.test(normalized)) throw new Error("Enter a valid amount in naira.");
@@ -38,7 +128,7 @@ function refundReference() {
   return `GB_REFUND_${Date.now()}_${randomBytes(5).toString("hex")}`;
 }
 
-async function writeAudit(tx: Prisma.TransactionClient, input: { actorId?: string; systemSource?: string; action: string; refundId: string; orderId: string; reference: string; amountKobo: number; status: string; reason?: string }) {
+async function writeAudit(tx: Prisma.TransactionClient, input: { actorId?: string; systemSource?: string; action: string; refundId: string; orderId: string; reference: string; amountKobo: number; status: string; reason?: string; context?: Record<string, unknown> }) {
   await tx.activityLog.create({
     data: {
       userId: input.actorId ?? null,
@@ -52,6 +142,7 @@ async function writeAudit(tx: Prisma.TransactionClient, input: { actorId?: strin
         amountKobo: input.amountKobo,
         status: input.status,
         ...(input.reason ? { reason: input.reason.slice(0, 500) } : {}),
+        ...input.context,
       },
     },
   });
@@ -101,13 +192,24 @@ export async function requestRefund(input: {
       select: { amountKobo: true, status: true },
     });
     const completedExternal = await tx.customerReturn.aggregate({
-      where: { orderId: input.orderId, refundStatus: "COMPLETED", refundAmount: { not: null } },
+      where: { orderId: input.orderId, refundStatus: "COMPLETED", refundAmount: { not: null }, restockOnRefund: false },
       _sum: { refundAmount: true },
     });
     const externalRefundKobo = Math.round(Number(completedExternal._sum.refundAmount ?? 0) * 100);
     const remaining = Math.max(0, getRemainingRefundableKobo(latestOrderAmountKobo, existing) - externalRefundKobo);
     const amountKobo = requestedAmountKobo ?? remaining;
     validateRefundAmount(amountKobo, remaining);
+    const returns = await tx.customerReturn.findMany({
+      where: { orderId: input.orderId, refundStatus: "PENDING", restockOnRefund: true, restockQuantity: { gt: 0 } },
+      include: { orderItem: { select: { unitPrice: true } }, refundAllocations: { select: { quantity: true, refund: { select: { status: true } } } } },
+      orderBy: [{ businessDate: "asc" }, { createdAt: "asc" }],
+    });
+    const allocations = allocateRefundToReturnedUnits(amountKobo, returns.map((entry) => ({
+      id: entry.id,
+      restockQuantity: entry.restockQuantity,
+      unitPrice: Number(entry.orderItem.unitPrice),
+      allocatedQuantity: entry.refundAllocations.filter((allocation) => !["FAILED", "REJECTED"].includes(allocation.refund.status)).reduce((sum, allocation) => sum + allocation.quantity, 0),
+    })));
     const created = await tx.refund.create({
       data: {
         orderId: input.orderId,
@@ -123,6 +225,7 @@ export async function requestRefund(input: {
         initiatedById: user.id,
       },
     });
+    await tx.refundReturnAllocation.createMany({ data: allocations.map((allocation) => ({ ...allocation, refundId: created.id })) });
     await writeAudit(tx, {
       actorId: user.id, action: "REFUND_REQUESTED", refundId: created.id, orderId: input.orderId,
       reference: created.reference, amountKobo, status: created.status, reason,
@@ -149,11 +252,15 @@ export async function rejectRefund(refundId: string, reason: string) {
 async function applyProviderResult(refundId: string, result: {
   status: RefundStatus; paystackRefundId?: string | null; responseMetadata?: Record<string, unknown>;
   failureReason?: string | null; lastReconciledAt?: Date;
-}, actorId?: string, systemSource?: string) {
+}, actorId?: string, systemSource?: string, processedWebhook = false) {
   await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT "id" FROM "Refund" WHERE "id" = ${refundId} FOR UPDATE`;
     const current = await tx.refund.findUnique({ where: { id: refundId } });
     if (!current) throw new Error("Refund record not found.");
-    if (current.status === "PROCESSED" && result.status !== "PROCESSED") return;
+    if (result.status === "PROCESSED" && !processedWebhook) {
+      result = { ...result, status: "PROCESSING" };
+    }
+    if (!shouldApplyRefundStatusTransition(current.status, result.status)) return;
     if (["FAILED", "REJECTED"].includes(current.status) && result.status !== "PROCESSED") return;
     const updated = await tx.refund.update({
       where: { id: refundId },
@@ -164,13 +271,78 @@ async function applyProviderResult(refundId: string, result: {
         failureReason: result.failureReason === undefined ? undefined : result.failureReason,
         lastReconciledAt: result.lastReconciledAt ?? new Date(),
         completedAt: result.status === "PROCESSED" ? (current.completedAt ?? new Date()) : null,
+        needsAttentionCount: result.status === "NEEDS_ATTENTION" ? { increment: 1 } : undefined,
       },
     });
-    const action = result.status === "PROCESSED" ? "REFUND_COMPLETED" : result.status === "FAILED" ? "REFUND_FAILED" : "REFUND_STATUS_CHANGED";
-    await writeAudit(tx, { actorId, systemSource, action, refundId, orderId: updated.orderId, reference: updated.reference, amountKobo: updated.amountKobo, status: updated.status, reason: result.failureReason ?? undefined });
+    const isNeedsAttention = result.status === "NEEDS_ATTENTION";
+    const isRetriedFinal = !!current.customerDetailsRetryAt && (result.status === "PROCESSED" || result.status === "FAILED");
+    const action = isNeedsAttention ? "REFUND_NEEDS_ATTENTION"
+      : isRetriedFinal ? result.status === "PROCESSED" ? "REFUND_RETRY_PROCESSED" : "REFUND_RETRY_FAILED"
+        : result.status === "PROCESSED" ? "REFUND_COMPLETED" : result.status === "FAILED" ? "REFUND_FAILED" : "REFUND_STATUS_CHANGED";
+    const orderForNotice = isNeedsAttention || isRetriedFinal ? await tx.order.findUniqueOrThrow({
+      where: { id: updated.orderId }, select: { orderNumber: true, customer: { select: { name: true } } },
+    }) : null;
+    await writeAudit(tx, {
+      actorId, systemSource, action, refundId, orderId: updated.orderId, reference: updated.reference,
+      amountKobo: updated.amountKobo, status: updated.status, reason: result.failureReason ?? undefined,
+      context: orderForNotice ? { orderNumber: orderForNotice.orderNumber, customerName: orderForNotice.customer.name } : undefined,
+    });
+    if (isNeedsAttention || isRetriedFinal) {
+      const alertType = isNeedsAttention ? "NEEDS_ATTENTION" : result.status as "PROCESSED" | "FAILED";
+      const dedupePart = isNeedsAttention ? `attention-${updated.needsAttentionCount}` : `retry-${current.customerDetailsRetryAt!.getTime()}-${result.status.toLowerCase()}`;
+      await enqueueRefundAdminAlert(tx, { eventKey: `refund-admin:${updated.id}:${dedupePart}`, eventLabel: alertType, refundId: updated.id });
+    }
     if (result.status === "PROCESSED") {
+      const allocations = await tx.refundReturnAllocation.findMany({
+        where: { refundId: updated.id },
+        include: { customerReturn: { include: { orderItem: { select: { productId: true, variantId: true }, }, order: { select: { orderNumber: true } } } } },
+      });
+      await applyProcessedRefundAccounting({
+        status: result.status, currentStatus: current.status, confirmedByWebhook: processedWebhook,
+        refundId: updated.id, orderId: updated.orderId, reference: updated.reference,
+        amountKobo: updated.amountKobo, reason: updated.reason, actorId: updated.approvedById ?? updated.initiatedById,
+        allocations: allocations.map((allocation) => ({
+          id: allocation.id, customerReturnId: allocation.customerReturnId, quantity: allocation.quantity,
+          amountKobo: allocation.amountKobo, restoredAt: allocation.restoredAt,
+          restockOnRefund: allocation.customerReturn.restockOnRefund, restockQuantity: allocation.customerReturn.restockQuantity,
+        })),
+      }, {
+        createRevenueAdjustment: async () => {
+          await tx.revenueAdjustment.create({ data: {
+            refundId: updated.id, orderId: updated.orderId, amountKobo: updated.amountKobo,
+            reference: updated.reference, reason: updated.reason, actorId: updated.approvedById ?? updated.initiatedById,
+          } });
+        },
+        restoreInventory: async (entry) => {
+          const allocation = allocations.find((candidate) => candidate.id === entry.id)!;
+        const customerReturn = allocation.customerReturn;
+        const movementReason = `[PAYSTACK_REFUND][REFUND:${updated.reference}][ORDER:${customerReturn.order.orderNumber}][RETURN:${customerReturn.id}][ACTOR:${updated.approvedById ?? updated.initiatedById}] ${updated.reason}`;
+        if (customerReturn.orderItem.variantId) {
+          await tx.$queryRaw`SELECT "id" FROM "ProductVariant" WHERE "id" = ${customerReturn.orderItem.variantId} FOR UPDATE`;
+          await tx.productVariant.update({ where: { id: customerReturn.orderItem.variantId }, data: { currentStock: { increment: entry.quantity }, returnedStock: { increment: entry.quantity } } });
+          await tx.variantInventoryLog.create({ data: { variantId: customerReturn.orderItem.variantId, refundId: updated.id, orderId: updated.orderId, changeType: "RETURN", quantity: entry.quantity, reason: movementReason, performedById: updated.approvedById ?? updated.initiatedById } });
+        } else {
+          const inventory = await tx.inventory.findUnique({ where: { productId: customerReturn.orderItem.productId }, select: { id: true } });
+          if (!inventory) throw new Error("Inventory record missing for a returned product; refund transaction rolled back.");
+          await tx.$queryRaw`SELECT "id" FROM "Inventory" WHERE "id" = ${inventory.id} FOR UPDATE`;
+          await tx.inventory.update({ where: { id: inventory.id }, data: { currentStock: { increment: entry.quantity }, returnedStock: { increment: entry.quantity } } });
+          await tx.inventoryLog.create({ data: { inventoryId: inventory.id, refundId: updated.id, orderId: updated.orderId, changeType: "RETURN", quantity: entry.quantity, reason: movementReason, performedById: updated.approvedById ?? updated.initiatedById } });
+        }
+        },
+        markRestored: async (allocationId) => {
+        const allocation = allocations.find((candidate) => candidate.id === allocationId)!;
+        const customerReturn = allocation.customerReturn;
+        await tx.refundReturnAllocation.update({ where: { id: allocationId }, data: { restoredAt: new Date() } });
+        const allAllocations = await tx.refundReturnAllocation.findMany({ where: { customerReturnId: customerReturn.id }, select: { quantity: true, amountKobo: true, restoredAt: true } });
+        const restoredQuantity = allAllocations.filter((item) => item.restoredAt !== null).reduce((sum, item) => sum + item.quantity, 0);
+        if (restoredQuantity >= customerReturn.restockQuantity) {
+          const refundedKobo = allAllocations.reduce((sum, item) => sum + item.amountKobo, 0);
+          await tx.customerReturn.update({ where: { id: customerReturn.id }, data: { refundStatus: "COMPLETED", refundAmount: refundedKobo / 100 } });
+        }
+        },
+      });
       const completed = await tx.refund.aggregate({ where: { orderId: updated.orderId, status: "PROCESSED" }, _sum: { amountKobo: true } });
-      const completedExternal = await tx.customerReturn.aggregate({ where: { orderId: updated.orderId, refundStatus: "COMPLETED", refundAmount: { not: null } }, _sum: { refundAmount: true } });
+      const completedExternal = await tx.customerReturn.aggregate({ where: { orderId: updated.orderId, refundStatus: "COMPLETED", refundAmount: { not: null }, restockOnRefund: false }, _sum: { refundAmount: true } });
       const externalRefundKobo = Math.round(Number(completedExternal._sum.refundAmount ?? 0) * 100);
       if ((completed._sum.amountKobo ?? 0) + externalRefundKobo >= updated.orderAmountKobo) {
         const orderChanged = await tx.order.updateMany({ where: { id: updated.orderId, status: { notIn: ["CANCELLED", "RETURNED", "REFUNDED"] } }, data: { status: "REFUNDED" } });
@@ -214,7 +386,7 @@ export async function approveRefund(refundId: string) {
     if (current.initiatedById === user.id) throw new Error("You cannot approve a refund you requested.");
     const existing = await tx.refund.findMany({ where: { orderId: refund.orderId, status: { in: REFUNDABLE_STATUSES } }, select: { amountKobo: true, status: true } });
     const reserved = existing.reduce((sum, item) => sum + item.amountKobo, 0);
-    const completedExternal = await tx.customerReturn.aggregate({ where: { orderId: refund.orderId, refundStatus: "COMPLETED", refundAmount: { not: null } }, _sum: { refundAmount: true } });
+    const completedExternal = await tx.customerReturn.aggregate({ where: { orderId: refund.orderId, refundStatus: "COMPLETED", refundAmount: { not: null }, restockOnRefund: false }, _sum: { refundAmount: true } });
     const externalRefundKobo = Math.round(Number(completedExternal._sum.refundAmount ?? 0) * 100);
     if (reserved + externalRefundKobo > refund.orderAmountKobo) throw new Error("Refund balance is over-reserved. Reconcile this order before approval.");
     const changed = await tx.refund.updateMany({ where: { id: refundId, status: "PENDING_APPROVAL" }, data: { status: "PROCESSING", approvedById: user.id, approvedAt: new Date(), submittedAt: new Date() } });
@@ -365,5 +537,5 @@ export async function processRefundWebhook(input: { event: string; data: { refun
     paystackRefundId: input.data.id ? String(input.data.id) : undefined,
     responseMetadata: { providerEvent: input.event, providerStatus: input.data.status ?? status.toLowerCase() },
     failureReason: status === "FAILED" ? "Paystack marked this refund as failed." : status === "NEEDS_ATTENTION" ? "Paystack needs additional customer bank details to continue." : null,
-  }, undefined, "paystack_webhook");
+  }, undefined, "paystack_webhook", true);
 }

@@ -76,6 +76,7 @@ type OrderDetailData = {
   canSeeFinancials: boolean;
   refunds: {
     id: string;
+    paystackRefundId: string | null;
     reference: string;
     amountKobo: number;
     type: "FULL" | "PARTIAL";

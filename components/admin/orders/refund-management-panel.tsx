@@ -2,11 +2,12 @@
 
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
-import { approveRefund, reconcileRefund, rejectRefund, requestRefund, retryUnconfirmedRefund } from "@/lib/actions/refunds";
+import { approveRefund, getRefundBanks, reconcileRefund, rejectRefund, requestRefund, resolveRefundBankAccount, retryRefundWithCustomerDetails, retryUnconfirmedRefund } from "@/lib/actions/refunds";
 
 type RefundStatus = "PENDING_APPROVAL" | "APPROVED" | "PROCESSING" | "PROCESSED" | "FAILED" | "REQUIRES_RECONCILIATION" | "NEEDS_ATTENTION" | "REJECTED";
 type RefundItem = {
   id: string;
+  paystackRefundId: string | null;
   reference: string;
   amountKobo: number;
   type: "FULL" | "PARTIAL";
@@ -27,7 +28,7 @@ const STATUS_LABEL: Record<RefundStatus, string> = {
   PROCESSED: "Refund processed",
   FAILED: "Failed",
   REQUIRES_RECONCILIATION: "Needs reconciliation",
-  NEEDS_ATTENTION: "Paystack needs attention",
+  NEEDS_ATTENTION: "Needs Attention – Bank Details Required",
   REJECTED: "Request rejected",
 };
 const STATUS_STYLE: Record<RefundStatus, string> = {
@@ -72,12 +73,48 @@ export function RefundManagementPanel({
   const [showConfirm, setShowConfirm] = useState(false);
   const [confirmApproval, setConfirmApproval] = useState<RefundItem | null>(null);
   const [confirmRetry, setConfirmRetry] = useState<RefundItem | null>(null);
+  const [bankDetailsRefund, setBankDetailsRefund] = useState<RefundItem | null>(null);
+  const [banks, setBanks] = useState<Array<{ id: string; name: string }>>([]);
+  const [bankId, setBankId] = useState("");
+  const [accountNumber, setAccountNumber] = useState("");
+  const [resolvedAccountName, setResolvedAccountName] = useState("");
+  const [bankBusy, setBankBusy] = useState(false);
+  const [bankConfirmed, setBankConfirmed] = useState(false);
   const [rejecting, setRejecting] = useState<RefundItem | null>(null);
   const [rejectionReason, setRejectionReason] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [requestBusy, setRequestBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+
+  async function openBankDetails(refund: RefundItem) {
+    setError(null); setMessage(null); setBankDetailsRefund(refund); setBanks([]);
+    setBankId(""); setAccountNumber(""); setResolvedAccountName(""); setBankConfirmed(false); setBankBusy(true);
+    try { setBanks(await getRefundBanks()); }
+    catch (e) { setError(e instanceof Error ? e.message : "Could not load the Paystack bank list."); }
+    finally { setBankBusy(false); }
+  }
+
+  async function resolveBankAccount() {
+    if (!bankDetailsRefund || !bankId || accountNumber.length !== 10) return;
+    setBankBusy(true); setError(null); setResolvedAccountName(""); setBankConfirmed(false);
+    try {
+      const result = await resolveRefundBankAccount({ refundId: bankDetailsRefund.id, bankId, accountNumber });
+      setResolvedAccountName(result.accountName);
+    } catch (e) { setError(e instanceof Error ? e.message : "Could not resolve that bank account."); }
+    finally { setBankBusy(false); }
+  }
+
+  async function submitBankDetailsRetry() {
+    if (!bankDetailsRefund || !resolvedAccountName || !bankConfirmed) return;
+    setBankBusy(true); setError(null);
+    try {
+      await retryRefundWithCustomerDetails({ refundId: bankDetailsRefund.id, bankId, accountNumber, resolvedAccountName, confirmed: bankConfirmed });
+      setBankDetailsRefund(null); setAccountNumber(""); setResolvedAccountName(""); setBankId(""); setBankConfirmed(false);
+      setMessage("Paystack accepted the retry and is processing the refund. Revenue and stock will change only after refund.processed.");
+    } catch (e) { setError(e instanceof Error ? e.message : "Could not retry the refund with these details."); }
+    finally { setBankBusy(false); router.refresh(); }
+  }
 
   const summary = useMemo(() => {
     const processedByPaystack = refunds.filter((refund) => refund.status === "PROCESSED").reduce((sum, refund) => sum + refund.amountKobo, 0);
@@ -208,7 +245,7 @@ export function RefundManagementPanel({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 id="refund-heading" className="font-display text-lg text-ink">Refunds</h2>
-          <p className="mt-1 max-w-xl text-sm text-ink/55">Refunds are based on the order amount shown here. A request needs Super Admin approval before it is sent to Paystack.</p>
+          <p className="mt-1 max-w-xl text-sm text-ink/55">Refunds use the Giftij Brandy order amount. Record and inspect the returned products in good condition first; only Paystack confirmation completes the refund and restores stock.</p>
         </div>
         {canRequest && (
           <button type="button" onClick={openRequest} disabled={!paymentReference || summary.remaining <= 0 || hasReconciliationBlock}
@@ -257,7 +294,8 @@ export function RefundManagementPanel({
                     <button type="button" onClick={() => { setRejecting(refund); setRejectionReason(""); }} disabled={!!busyId} className="rounded-lg border border-red-200 px-3 py-2 text-xs font-semibold text-red-700 disabled:opacity-50">Reject request</button>
                   </>}
                   {canApprove && refund.status === "PENDING_APPROVAL" && refund.initiatedBy.id === currentUserId && <span className="self-center text-xs text-amber-800">Another Super Admin must approve this request.</span>}
-                  {canApprove && ["PROCESSING", "REQUIRES_RECONCILIATION", "NEEDS_ATTENTION"].includes(refund.status) && <button type="button" onClick={() => void reconcile(refund)} disabled={!!busyId} className="rounded-lg border border-cream px-3 py-2 text-xs font-semibold text-ink disabled:opacity-50">{busyId === refund.id ? "Checking Paystack…" : "Check Paystack status"}</button>}
+                  {canApprove && ["PROCESSING", "REQUIRES_RECONCILIATION", "NEEDS_ATTENTION"].includes(refund.status) && <button type="button" onClick={() => void reconcile(refund)} disabled={!!busyId || bankBusy} className="rounded-lg border border-cream px-3 py-2 text-xs font-semibold text-ink disabled:opacity-50">{busyId === refund.id ? "Checking Paystack…" : "Check Paystack status"}</button>}
+                  {canApprove && refund.status === "NEEDS_ATTENTION" && <button type="button" onClick={() => void openBankDetails(refund)} disabled={bankBusy || !refund.paystackRefundId} className="rounded-lg border border-orange-200 bg-orange-50 px-3 py-2 text-xs font-semibold text-orange-900 disabled:opacity-50">Provide Bank Details</button>}
                   {canApprove && refund.status === "REQUIRES_RECONCILIATION" && <button type="button" onClick={() => setConfirmRetry(refund)} disabled={!!busyId} className="rounded-lg border border-orange-200 bg-orange-50 px-3 py-2 text-xs font-semibold text-orange-900 disabled:opacity-50">Retry same reference safely</button>}
                 </div>
               </li>
@@ -284,7 +322,7 @@ export function RefundManagementPanel({
             <textarea value={reason} onChange={(e) => setReason(e.target.value)} rows={3} maxLength={500} className="mt-1 w-full rounded-xl border border-cream px-3 py-2 font-normal outline-none focus:ring-2 focus:ring-gold/50" placeholder="Briefly explain why this refund is requested." />
             <span className="mt-1 block text-right text-xs font-normal text-ink/45">{reason.length}/500</span>
           </label>
-          <p className="rounded-xl bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900">Submitting this request does not send money. A different Super Admin must approve it before it is sent to Paystack. Refunding does not restock products.</p>
+          <p className="rounded-xl bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900">Submitting this request does not send money. A different Super Admin must approve it before it is sent to Paystack. The amount must match the inspected, restockable returned quantities.</p>
           <div className="flex justify-end gap-2 pt-1"><button type="button" onClick={() => setRequestKey("")} className="rounded-xl px-4 py-2 text-sm text-ink/65 hover:bg-cream/50">Cancel</button><button type="submit" disabled={!formValid} className="rounded-xl bg-gold px-4 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50">Review request</button></div>
         </form>
       </Modal>}
@@ -299,7 +337,7 @@ export function RefundManagementPanel({
       {confirmApproval && <Modal title="Send this refund to Paystack?" onClose={() => setConfirmApproval(null)}>
         <p className="text-sm leading-relaxed text-ink/70">You are approving {naira(confirmApproval.amountKobo)} for order refund. This sends an actual refund request to Paystack and cannot be automatically recalled.</p>
         <div className="mt-3 rounded-xl bg-cream/40 p-3 text-sm"><p>Reference: <span className="break-all font-mono text-xs">{confirmApproval.reference}</span></p><p className="mt-2">Requested by {confirmApproval.initiatedBy.name}</p><p className="mt-1">Reason: {confirmApproval.reason}</p></div>
-        <p className="mt-3 text-xs text-ink/50">Paystack may report the refund as pending or processing. The order will only show fully refunded after Paystack confirms processing. Inventory is not changed.</p>
+        <p className="mt-3 text-xs text-ink/50">Stock and recognised revenue change together only after a verified Paystack refund.processed event.</p>
         <div className="mt-5 flex justify-end gap-2"><button type="button" onClick={() => setConfirmApproval(null)} disabled={!!busyId} className="rounded-xl px-4 py-2 text-sm text-ink/65 hover:bg-cream/50">Cancel</button><button type="button" onClick={() => void sendApproval()} disabled={!!busyId} className="rounded-xl bg-red-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{busyId === confirmApproval.id ? "Submitting…" : "Approve and submit"}</button></div>
       </Modal>}
 
@@ -308,6 +346,20 @@ export function RefundManagementPanel({
         <div className="mt-3 rounded-xl bg-cream/40 p-3 text-sm"><p>Amount: {naira(confirmRetry.amountKobo)}</p><p className="mt-1 break-all font-mono text-xs">{confirmRetry.reference}</p></div>
         <p className="mt-3 text-xs text-ink/50">This can submit an actual refund to Paystack if the earlier request was not received.</p>
         <div className="mt-5 flex justify-end gap-2"><button type="button" onClick={() => setConfirmRetry(null)} disabled={!!busyId} className="rounded-xl px-4 py-2 text-sm text-ink/65 hover:bg-cream/50">Cancel</button><button type="button" onClick={() => void retrySameReference()} disabled={!!busyId} className="rounded-xl bg-red-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{busyId === confirmRetry.id ? "Checking and retrying…" : "Confirm safe retry"}</button></div>
+      </Modal>}
+
+      {bankDetailsRefund && <Modal title="Provide Bank Details" onClose={() => { if (!bankBusy) { setBankDetailsRefund(null); setAccountNumber(""); setResolvedAccountName(""); setBankId(""); setBankConfirmed(false); } }}>
+        <div className="space-y-4">
+          <p className="text-sm text-ink/65">Paystack needs the customer’s bank account to continue refund {bankDetailsRefund.reference} for {naira(bankDetailsRefund.amountKobo)}. Details are sent securely to Paystack and are not saved in Giftij Brandy.</p>
+          <label className="block text-sm font-medium text-ink">Bank<select value={bankId} onChange={(event) => { setBankId(event.target.value); setResolvedAccountName(""); setBankConfirmed(false); }} disabled={bankBusy || banks.length === 0} className="mt-1 w-full rounded-xl border border-cream px-3 py-2"><option value="">{bankBusy && banks.length === 0 ? "Loading banks…" : "Select a bank"}</option>{banks.map((bank) => <option key={bank.id} value={bank.id}>{bank.name}</option>)}</select></label>
+          <label className="block text-sm font-medium text-ink">Account number<input type="password" inputMode="numeric" autoComplete="off" maxLength={10} value={accountNumber} onChange={(event) => { const value = event.target.value.replace(/\D/g, "").slice(0, 10); setAccountNumber(value); setResolvedAccountName(""); setBankConfirmed(false); }} className="mt-1 w-full rounded-xl border border-cream px-3 py-2" placeholder="10 digits" aria-describedby="refund-account-privacy" /><span id="refund-account-privacy" className="mt-1 block text-xs font-normal text-ink/50">Masked on screen; never added to audit logs or email.</span></label>
+          <label className="block text-sm font-medium text-ink">Currency<select value="NGN" disabled className="mt-1 w-full rounded-xl border border-cream bg-cream/30 px-3 py-2"><option value="NGN">NGN – Nigerian Naira</option></select></label>
+          <button type="button" onClick={() => void resolveBankAccount()} disabled={bankBusy || !bankId || accountNumber.length !== 10} className="rounded-xl border border-cream px-4 py-2 text-sm font-semibold text-ink disabled:opacity-50">{bankBusy ? "Checking…" : "Resolve account name"}</button>
+          {resolvedAccountName && <div className="rounded-xl bg-green-50 p-3"><p className="text-xs text-green-800">Resolved account name</p><p className="mt-1 font-semibold text-green-950">{resolvedAccountName}</p></div>}
+          {resolvedAccountName && <label className="flex items-start gap-2 text-sm text-ink/75"><input type="checkbox" checked={bankConfirmed} onChange={(event) => setBankConfirmed(event.target.checked)} className="mt-1" />I confirm this resolved account name belongs to the customer and approve sending these details to Paystack.</label>}
+          {error && <p role="alert" className="rounded-xl bg-red-50 px-3 py-2 text-sm text-red-800">{error}</p>}
+          <div className="flex justify-end gap-2"><button type="button" onClick={() => { setBankDetailsRefund(null); setAccountNumber(""); setResolvedAccountName(""); setBankId(""); setBankConfirmed(false); }} disabled={bankBusy} className="rounded-xl px-4 py-2 text-sm text-ink/65">Cancel</button><button type="button" onClick={() => void submitBankDetailsRetry()} disabled={bankBusy || !bankConfirmed} className="rounded-xl bg-red-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{bankBusy ? "Submitting…" : "Confirm and retry refund"}</button></div>
+        </div>
       </Modal>}
 
       {rejecting && <Modal title="Reject refund request" onClose={() => setRejecting(null)}>
