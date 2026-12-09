@@ -11,7 +11,7 @@ import { allocateRefundToReturnedUnits } from "@/lib/refunds/allocations";
 import { applyProcessedRefundAccounting } from "@/lib/refunds/processed-accounting";
 import { shouldApplyRefundStatusTransition } from "@/lib/refunds/status-transition";
 import { createPaystackRefund, fetchPaystackRefundByReference, PaystackRefundRejectedError, verifyOriginalTransaction } from "@/lib/paystack/refunds";
-import { enqueueRefundAdminAlert } from "@/lib/email/outbox";
+import { enqueueRefundAdminAlert, enqueueRefundCustomerEmail } from "@/lib/email/outbox";
 import { listPaystackNigerianBanks, resolvePaystackBankAccount, retryPaystackRefundWithCustomerDetails } from "@/lib/paystack/refunds";
 
 const REFUNDABLE_STATUSES: RefundStatus[] = [
@@ -298,6 +298,10 @@ async function applyProviderResult(refundId: string, result: {
     if (result.status === "PROCESSED" && !processedWebhook) {
       result = { ...result, status: "PROCESSING" };
     }
+    // Queue on every processing acknowledgement; the stable event key prevents duplicates.
+    if (result.status === "PROCESSING") {
+      await enqueueRefundCustomerEmail(tx, { refundId: current.id, eventType: "REFUND_PROCESSING" });
+    }
     if (!shouldApplyRefundStatusTransition(current.status, result.status)) return;
     if (["FAILED", "REJECTED"].includes(current.status) && result.status !== "PROCESSED") return;
     const updated = await tx.refund.update({
@@ -379,6 +383,8 @@ async function applyProviderResult(refundId: string, result: {
         }
         },
       });
+      // Queue only after accounting succeeds, in this same transaction.
+      await enqueueRefundCustomerEmail(tx, { refundId: updated.id, eventType: "REFUND_PROCESSED" });
       const completed = await tx.refund.aggregate({ where: { orderId: updated.orderId, status: "PROCESSED" }, _sum: { amountKobo: true } });
       const completedExternal = await tx.customerReturn.aggregate({ where: { orderId: updated.orderId, refundStatus: "COMPLETED", refundAmount: { not: null }, restockOnRefund: false }, _sum: { refundAmount: true } });
       const externalRefundKobo = Math.round(Number(completedExternal._sum.refundAmount ?? 0) * 100);

@@ -81,6 +81,32 @@ export async function enqueueRefundAdminAlert(tx: Prisma.TransactionClient, inpu
   }
 }
 
+/** Queue one customer email per Paystack refund lifecycle milestone. */
+export async function enqueueRefundCustomerEmail(tx: Prisma.TransactionClient, input: { refundId: string; eventType: "REFUND_PROCESSING" | "REFUND_PROCESSED" }): Promise<void> {
+  const refund = await tx.refund.findUniqueOrThrow({
+    where: { id: input.refundId },
+    select: {
+      reference: true, transactionReference: true, amountKobo: true,
+      order: { select: { orderNumber: true, createdAt: true, customer: { select: { name: true, email: true } } } },
+      returnAllocations: { select: { quantity: true, customerReturn: { select: { orderItem: { select: { unitPrice: true, product: { select: { name: true, slug: true } }, variant: { select: { value: true } } } } } } } },
+    },
+  });
+  const items = refund.returnAllocations.map((allocation) => ({
+    name: allocation.customerReturn.orderItem.product.name, slug: allocation.customerReturn.orderItem.product.slug,
+    variant: allocation.customerReturn.orderItem.variant?.value ?? null, quantity: allocation.quantity,
+    unitPrice: Number(allocation.customerReturn.orderItem.unitPrice),
+  }));
+  const isProcessed = input.eventType === "REFUND_PROCESSED";
+  await enqueueEmail(tx, {
+    eventKey: `refund-customer:${refund.reference}:${isProcessed ? "processed" : "processing"}`,
+    eventType: input.eventType, recipientEmail: refund.order.customer.email, recipientName: refund.order.customer.name,
+    payload: { customerName: refund.order.customer.name, orderNumber: refund.order.orderNumber,
+      orderDate: refund.order.createdAt.toISOString(), refundDate: new Date().toISOString(),
+      refundAmount: refund.amountKobo / 100, originalPaymentReference: refund.transactionReference,
+      refundReference: refund.reference, items,
+    } as Prisma.InputJsonValue,
+  });
+}
 const CUSTOMER_SERVICE_EMAIL = "jacobsgift3@gmail.com";
 
 /** Keep this estimate identical to the checkout fee estimate. It is display-only

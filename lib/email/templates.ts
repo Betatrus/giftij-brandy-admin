@@ -224,6 +224,23 @@ export function renderTransactionalEmail(eventType: EmailEventType, value: unkno
       detailHtml = `${summaryCard(`${orderNumberRow}${payload.refundAmount !== null && payload.refundAmount !== undefined ? `<tr><td style="padding:8px 0;color:${MUTED};font-size:14px">Refund amount</td><td align="right" style="padding:8px 0;color:${INK};font-size:15px;font-weight:600">${escapeHtml(money(payload.refundAmount))}</td></tr>` : ""}`)}${payload.productName ? `<p style="color:${MUTED};font-size:14px">Item: ${escapeHtml(str(payload.productName))} × ${Number(payload.quantityReturned) || 1}</p>` : ""}`;
       detailText = `Order number: ${orderNumber}\n${payload.refundAmount !== null && payload.refundAmount !== undefined ? `Refund amount: ${money(payload.refundAmount)}\n` : ""}${payload.productName ? `Item: ${str(payload.productName)} × ${Number(payload.quantityReturned) || 1}\n` : ""}`;
       break;
+    case "REFUND_PROCESSING":
+    case "REFUND_PROCESSED": {
+      const refundReference = str(payload.refundReference);
+      const paymentReference = str(payload.originalPaymentReference);
+      const refundAmount = money(payload.refundAmount);
+      const refundDate = dateLabel(payload.refundDate);
+      const isProcessed = eventType === "REFUND_PROCESSED";
+      subject = isProcessed ? `Your Giftij Brandy refund for order ${orderNumber} has been processed` : `We’ve received your refund request — order ${orderNumber}`;
+      heading = isProcessed ? "Your refund has been processed" : "Your refund is being processed";
+      intro = isProcessed
+        ? "Paystack has confirmed that your refund has been processed. Depending on your bank or payment provider, it may take additional time for the funds to appear in your account."
+        : "We’ve received your refund request and submitted it to Paystack. It is currently being processed. The time it takes depends on Paystack and your bank or payment provider. We’ll contact you if we need any additional information.";
+      const rows = `${orderNumberRow}${dateRow}<tr><td style="padding:8px 0;color:${MUTED};font-size:14px">Refund amount</td><td align="right" style="padding:8px 0;color:${INK};font-size:15px;font-weight:700">${escapeHtml(refundAmount)}</td></tr><tr><td style="padding:8px 0;color:${MUTED};font-size:14px">Original payment reference</td><td align="right" style="padding:8px 0;color:${INK};font-size:13px">${escapeHtml(paymentReference)}</td></tr><tr><td style="padding:8px 0;color:${MUTED};font-size:14px">Giftij Brandy refund reference</td><td align="right" style="padding:8px 0;color:${INK};font-size:13px">${escapeHtml(refundReference)}</td></tr><tr><td style="padding:8px 0;color:${MUTED};font-size:14px">${isProcessed ? "Update date" : "Request date"}</td><td align="right" style="padding:8px 0;color:${INK};font-size:14px">${escapeHtml(refundDate)}</td></tr>`;
+      detailHtml = `${summaryCard(rows)}${itemSummary.html ? `<h2 style="margin:22px 0 8px;color:${INK};font-size:18px">Refunded items</h2>${itemSummary.html}` : ""}`;
+      detailText = `Order number: ${orderNumber}\nRefund amount: ${refundAmount}\nOriginal payment reference: ${paymentReference}\nGiftij Brandy refund reference: ${refundReference}\n${isProcessed ? "Processed" : "Requested"} date: ${refundDate}\n${itemSummary.plain ? `\nRefunded items:\n${itemSummary.plain}\n` : ""}`;
+      break;
+    }
     case "REFUND_ADMIN_ALERT": {
       const eventLabel = str(payload.eventLabel);
       const customerName = str(payload.customerName, "Customer");
