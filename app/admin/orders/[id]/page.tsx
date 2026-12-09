@@ -1,7 +1,7 @@
 import { auth } from "@/auth";
 import { getOrder } from "@/lib/actions/orders";
 import { serializeOrder } from "@/lib/utils/serialize";
-import { canViewFinancials } from "@/lib/permissions";
+import { canViewFinancials, hasPermission } from "@/lib/permissions";
 import { OrderDetail } from "@/components/admin/orders/order-detail";
 import { Breadcrumbs } from "@/components/ui/breadcrumbs";
 import { BackLink } from "@/components/ui/back-link";
@@ -25,7 +25,12 @@ export default async function OrderDetailPage({ params }: { params: Promise<{ id
       />
       <BackLink href="/admin/orders" label="Back to Orders" />
       <h1 className="font-display text-2xl text-ink mb-6">Order {order.orderNumber}</h1>
-      <OrderDetail order={{ ...order, canSeeFinancials: canViewFinancials(session!.user.role) }} />
+      <OrderDetail
+        order={{ ...order, refunds: order.refunds ?? [], customerReturns: order.customerReturns ?? [], canSeeFinancials: canViewFinancials(session!.user.role) }}
+        currentUserId={session!.user.id}
+        canRequestRefund={hasPermission(session!.user.role, "refunds:request")}
+        canApproveRefund={hasPermission(session!.user.role, "refunds:approve")}
+      />
     </div>
   );
 }

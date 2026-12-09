@@ -20,6 +20,7 @@ import {
   releaseCheckoutReservationByReference,
 } from "@/lib/orders/stock-reservation";
 import { enqueueOrderEmail, enqueuePaymentFailedEmail, enqueueCustomerServicePaymentReceivedEmail } from "@/lib/email/outbox";
+import { processRefundWebhook } from "@/lib/actions/refunds";
 
 export const runtime = "nodejs";
 
@@ -44,6 +45,10 @@ type PaystackWebhookEvent = {
     reference: string;
     amount: number;
     currency?: string;
+    refund_reference?: string | null;
+    transaction_reference?: string;
+    status?: string;
+    id?: string | number;
 
     customer?: {
       email?: string;
@@ -466,6 +471,18 @@ export async function POST(
       await handleChargeFailed(
         event.data,
       );
+    } else if (event.event.startsWith("refund.")) {
+      await processRefundWebhook({
+        event: event.event,
+        data: {
+          refund_reference: event.data.refund_reference,
+          transaction_reference: event.data.transaction_reference,
+          amount: event.data.amount,
+          currency: event.data.currency,
+          status: event.data.status,
+          id: event.data.id,
+        },
+      });
     }
   } catch (err) {
     console.error(

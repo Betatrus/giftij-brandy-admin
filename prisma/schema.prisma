@@ -43,6 +43,22 @@ enum StaffRole {
   SUPPORT_ADMIN     // operational access only — financials hidden
 }
 
+enum RefundType {
+  FULL
+  PARTIAL
+}
+
+enum RefundStatus {
+  PENDING_APPROVAL
+  APPROVED
+  PROCESSING
+  PROCESSED
+  FAILED
+  REQUIRES_RECONCILIATION
+  NEEDS_ATTENTION
+  REJECTED
+}
+
 model User {
   id            String    @id @default(cuid())
   name          String
@@ -56,6 +72,8 @@ model User {
   activityLogs  ActivityLog[]
   blogPosts     BlogPost[]
   customerReturns CustomerReturn[]
+  initiatedRefunds Refund[] @relation("RefundInitiator")
+  approvedRefunds  Refund[] @relation("RefundApprover")
   inventoryLogsPerformed        InventoryLog[]
   variantInventoryLogsPerformed VariantInventoryLog[]
   assignedEnquiries  Enquiry[]   @relation("EnquiryAssignee")
@@ -407,6 +425,7 @@ model Order {
   customer        Customer    @relation(fields: [customerId], references: [id])
   items           OrderItem[]
   customerReturns CustomerReturn[]
+  refunds         Refund[]
   status          OrderStatus @default(PENDING)
   stockUnavailable Boolean    @default(false)
   cancellationReviewStatus CancellationReviewStatus @default(NONE)
@@ -428,6 +447,41 @@ model Order {
   @@index([status])
   @@index([customerId])
   @@index([createdAt])
+}
+
+model Refund {
+  id                         String       @id @default(cuid())
+  orderId                    String
+  order                      Order        @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  transactionReference       String
+  verifiedTransactionId      String
+  requestKey                 String       @unique
+  reference                  String       @unique
+  paystackRefundId           String?      @unique
+  amountKobo                 Int
+  orderAmountKobo            Int
+  verifiedTransactionAmountKobo Int
+  currency                   String       @default("NGN")
+  reason                     String       @db.Text
+  type                       RefundType
+  status                     RefundStatus @default(PENDING_APPROVAL)
+  initiatedById              String
+  initiatedBy                User         @relation("RefundInitiator", fields: [initiatedById], references: [id], onDelete: Restrict)
+  approvedById               String?
+  approvedBy                 User?        @relation("RefundApprover", fields: [approvedById], references: [id], onDelete: Restrict)
+  responseMetadata           Json?
+  failureReason              String?      @db.Text
+  initiatedAt                DateTime     @default(now())
+  approvedAt                 DateTime?
+  submittedAt                DateTime?
+  lastReconciledAt           DateTime?
+  completedAt                DateTime?
+  createdAt                  DateTime     @default(now())
+  updatedAt                  DateTime     @updatedAt
+
+  @@index([orderId, status])
+  @@index([transactionReference])
+  @@index([status, updatedAt])
 }
 
 model OrderNumberCounter {

@@ -32,6 +32,8 @@ export type Permission =
   | "orders:read"
   | "orders:write"
   | "orders:read:financials"
+  | "refunds:request"
+  | "refunds:approve"
   | "customers:read"
   | "customers:write"
   | "communications:read"
@@ -49,6 +51,7 @@ const ROLE_PERMISSIONS: Record<StaffRole, Permission[]> = {
     "products:read", "products:write", "products:read:financials",
     "inventory:read", "inventory:write",
     "orders:read", "orders:write", "orders:read:financials",
+    "refunds:request", "refunds:approve",
     "customers:read", "customers:write",
     "communications:read", "communications:write",
     "analytics:read", "analytics:read:financials",
@@ -59,6 +62,7 @@ const ROLE_PERMISSIONS: Record<StaffRole, Permission[]> = {
     "products:read", "products:write", "products:read:financials",
     "inventory:read", "inventory:write",
     "orders:read", "orders:write", "orders:read:financials",
+    "refunds:request",
     "customers:read", "customers:write",
     "communications:read", "communications:write",
     "analytics:read", "analytics:read:financials",

@@ -290,6 +290,19 @@ export async function getOrder(id: string) {
             createdAt: "asc",
           },
         },
+        ...(hasPermission(session.user.role, "orders:read:financials") ? {
+          refunds: {
+            orderBy: { createdAt: "desc" as const },
+            include: {
+              initiatedBy: { select: { id: true, name: true } },
+              approvedBy: { select: { id: true, name: true } },
+            },
+          },
+          customerReturns: {
+            where: { refundStatus: "COMPLETED" as const, refundAmount: { not: null } },
+            select: { id: true, refundAmount: true, createdAt: true, note: true },
+          },
+        } : {}),
       },
     });
 

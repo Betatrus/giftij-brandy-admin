@@ -20,6 +20,7 @@ import {
 } from "@/lib/utils/order-status";
 import { Badge } from "@/components/ui/badge";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { RefundManagementPanel } from "@/components/admin/orders/refund-management-panel";
 
 type OrderDetailData = {
   id: string;
@@ -73,12 +74,32 @@ type OrderDetailData = {
   }[];
 
   canSeeFinancials: boolean;
+  refunds: {
+    id: string;
+    reference: string;
+    amountKobo: number;
+    type: "FULL" | "PARTIAL";
+    status: "PENDING_APPROVAL" | "APPROVED" | "PROCESSING" | "PROCESSED" | "FAILED" | "REQUIRES_RECONCILIATION" | "NEEDS_ATTENTION" | "REJECTED";
+    reason: string;
+    failureReason: string | null;
+    createdAt: string;
+    updatedAt: string;
+    initiatedBy: { id: string; name: string };
+    approvedBy: { id: string; name: string } | null;
+  }[];
+  customerReturns: { id: string; refundAmount: number | null; createdAt: string; note: string | null }[];
 };
 
 export function OrderDetail({
   order,
+  currentUserId,
+  canRequestRefund,
+  canApproveRefund,
 }: {
   order: OrderDetailData;
+  currentUserId: string;
+  canRequestRefund: boolean;
+  canApproveRefund: boolean;
 }) {
   const router = useRouter();
 
@@ -451,6 +472,19 @@ export function OrderDetail({
           </div>
         )}
       </section>
+
+      {order.canSeeFinancials && (
+        <RefundManagementPanel
+          orderId={order.id}
+          orderAmountKobo={Math.round(order.subtotal * 100)}
+          paymentReference={order.paymentReference}
+          refunds={order.refunds}
+          completedReturnAmounts={order.customerReturns.map((entry) => Number(entry.refundAmount ?? 0))}
+          currentUserId={currentUserId}
+          canRequest={canRequestRefund}
+          canApprove={canApproveRefund}
+        />
+      )}
 
       <section className="bg-white rounded-2xl shadow-soft p-5 md:p-6">
         <h3 className="font-body text-sm font-medium text-ink mb-3">

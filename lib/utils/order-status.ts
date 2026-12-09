@@ -31,7 +31,7 @@ import type { OrderStatus } from "@prisma/client";
  * is the ONLY place that needs to change — every UI/action reads status
  * through the functions below, never the raw Prisma enum value directly.
  */
-export const ADMIN_ORDER_STATUSES = ["PENDING", "PROCESSING", "COMPLETED", "CANCELLED"] as const;
+export const ADMIN_ORDER_STATUSES = ["PENDING", "PROCESSING", "COMPLETED", "CANCELLED", "REFUNDED"] as const;
 export type AdminOrderStatus = (typeof ADMIN_ORDER_STATUSES)[number];
 
 const TO_SCHEMA: Record<AdminOrderStatus, OrderStatus> = {
@@ -39,6 +39,7 @@ const TO_SCHEMA: Record<AdminOrderStatus, OrderStatus> = {
   PROCESSING: "PROCESSING",
   COMPLETED: "DELIVERED",
   CANCELLED: "CANCELLED",
+  REFUNDED: "REFUNDED",
 };
 
 const FROM_SCHEMA: Partial<Record<OrderStatus, AdminOrderStatus>> = {
@@ -46,6 +47,7 @@ const FROM_SCHEMA: Partial<Record<OrderStatus, AdminOrderStatus>> = {
   PROCESSING: "PROCESSING",
   DELIVERED: "COMPLETED",
   CANCELLED: "CANCELLED",
+  REFUNDED: "REFUNDED",
 };
 
 export const ADMIN_ORDER_STATUS_LABELS: Record<AdminOrderStatus, string> = {
@@ -53,6 +55,7 @@ export const ADMIN_ORDER_STATUS_LABELS: Record<AdminOrderStatus, string> = {
   PROCESSING: "Processing",
   COMPLETED: "Completed",
   CANCELLED: "Cancelled",
+  REFUNDED: "Refunded",
 };
 
 export function toSchemaOrderStatus(status: AdminOrderStatus): OrderStatus {
@@ -83,6 +86,7 @@ export function assertValidOrderTransition(from: AdminOrderStatus, to: AdminOrde
     PROCESSING: ["COMPLETED", "CANCELLED"],
     COMPLETED: [],
     CANCELLED: [],
+    REFUNDED: [],
   };
   if (from === to) return;
   if (!allowed[from].includes(to)) {
