@@ -157,10 +157,14 @@ export function RefundManagementPanel({
     setRequestBusy(true);
     setError(null);
     try {
-      await requestRefund({ orderId, type: mode, amountNaira: amount, reason, requestKey });
+      const result = await requestRefund({ orderId, type: mode, amountNaira: amount, reason, requestKey });
       setShowConfirm(false);
       setRequestKey("");
-      setMessage("Refund request submitted for Super Admin approval. No money has been sent yet.");
+      setMessage(result.status === "PROCESSING"
+        ? "Refund successfully submitted to Paystack and is processing. Inventory and revenue will update only after Paystack confirms refund.processed."
+        : result.status === "REQUIRES_RECONCILIATION"
+          ? "The refund was created, but Paystack's response needs reconciliation. Check the refund status before retrying."
+          : `Refund submitted. Current Paystack status: ${result.status}.`);
       router.refresh();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not submit the refund request.");
@@ -312,11 +316,10 @@ export function RefundManagementPanel({
                 </div>
                 {refund.failureReason && <p className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-900">{refund.failureReason}</p>}
                 <div className="mt-3 flex flex-wrap gap-2">
-                  {canApprove && refund.status === "PENDING_APPROVAL" && refund.initiatedBy.id !== currentUserId && <>
+                  {canApprove && refund.status === "PENDING_APPROVAL" && <>
                     <button type="button" onClick={() => setConfirmApproval(refund)} disabled={!!busyId} className="rounded-lg bg-green-700 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">Approve and send to Paystack</button>
                     <button type="button" onClick={() => { setRejecting(refund); setRejectionReason(""); }} disabled={!!busyId} className="rounded-lg border border-red-200 px-3 py-2 text-xs font-semibold text-red-700 disabled:opacity-50">Reject request</button>
                   </>}
-                  {canApprove && refund.status === "PENDING_APPROVAL" && refund.initiatedBy.id === currentUserId && <span className="self-center text-xs text-amber-800">Another Super Admin must approve this request.</span>}
                   {canApprove && ["PROCESSING", "REQUIRES_RECONCILIATION", "NEEDS_ATTENTION"].includes(refund.status) && <button type="button" onClick={() => void reconcile(refund)} disabled={!!busyId || bankBusy} className="rounded-lg border border-cream px-3 py-2 text-xs font-semibold text-ink disabled:opacity-50">{busyId === refund.id ? "Checking Paystack…" : "Check Paystack status"}</button>}
                   {canApprove && refund.status === "NEEDS_ATTENTION" && <button type="button" onClick={() => void openBankDetails(refund)} disabled={bankBusy || !refund.paystackRefundId} className="rounded-lg border border-orange-200 bg-orange-50 px-3 py-2 text-xs font-semibold text-orange-900 disabled:opacity-50">Provide Bank Details</button>}
                   {canApprove && refund.status === "REQUIRES_RECONCILIATION" && <button type="button" onClick={() => setConfirmRetry(refund)} disabled={!!busyId} className="rounded-lg border border-orange-200 bg-orange-50 px-3 py-2 text-xs font-semibold text-orange-900 disabled:opacity-50">Retry same reference safely</button>}
@@ -345,7 +348,7 @@ export function RefundManagementPanel({
             <textarea value={reason} onChange={(e) => setReason(e.target.value)} rows={3} maxLength={500} className="mt-1 w-full rounded-xl border border-cream px-3 py-2 font-normal outline-none focus:ring-2 focus:ring-gold/50" placeholder="Briefly explain why this refund is requested." />
             <span className="mt-1 block text-right text-xs font-normal text-ink/45">{reason.length}/500</span>
           </label>
-          <p className="rounded-xl bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900">Submitting this request does not send money. A different Super Admin must approve it before it is sent to Paystack. The refund is associated with the products on this order. Stock is not changed until Paystack confirms the refund is processed.</p>
+          <p className="rounded-xl bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900">Confirming this refund sends it to Paystack immediately. No second Super Admin approval is required. The refund is associated with the products on this order. Stock is not changed until Paystack confirms the refund is processed.</p>
           <div className="flex justify-end gap-2 pt-1"><button type="button" onClick={() => setRequestKey("")} className="rounded-xl px-4 py-2 text-sm text-ink/65 hover:bg-cream/50">Cancel</button><button type="submit" disabled={!formValid} className="rounded-xl bg-gold px-4 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50">Review request</button></div>
         </form>
       </Modal>}
@@ -353,7 +356,7 @@ export function RefundManagementPanel({
       {showConfirm && <Modal title="Confirm refund request" onClose={() => setShowConfirm(false)}>
         <p className="text-sm leading-relaxed text-ink/70">Request {naira(requestedKobo)} for {mode === "FULL" ? "the full remaining order amount" : "a partial refund"}?</p>
         <div className="mt-3 rounded-xl bg-cream/40 p-3 text-sm"><p><span className="text-ink/55">Order:</span> {naira(orderAmountKobo)}</p><p className="mt-1"><span className="text-ink/55">Reason:</span> {reason}</p></div>
-        <p className="mt-3 text-xs text-ink/50">The request will wait for a different Super Admin. No refund is issued at this step.</p>
+        <p className="mt-3 text-xs text-ink/50">Your confirmation submits this refund to Paystack immediately.</p>
         <div className="mt-5 flex justify-end gap-2"><button type="button" onClick={() => setShowConfirm(false)} disabled={requestBusy} className="rounded-xl px-4 py-2 text-sm text-ink/65 hover:bg-cream/50">Back</button><button type="button" onClick={() => void sendRequest()} disabled={requestBusy} className="rounded-xl bg-gold px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{requestBusy ? "Submitting…" : "Submit request"}</button></div>
       </Modal>}
 
