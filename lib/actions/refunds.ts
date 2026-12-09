@@ -199,11 +199,46 @@ export async function requestRefund(input: {
     const remaining = Math.max(0, getRemainingRefundableKobo(latestOrderAmountKobo, existing) - externalRefundKobo);
     const amountKobo = requestedAmountKobo ?? remaining;
     validateRefundAmount(amountKobo, remaining);
-    const returns = await tx.customerReturn.findMany({
+    let returns = await tx.customerReturn.findMany({
       where: { orderId: input.orderId, refundStatus: "PENDING", restockOnRefund: true, restockQuantity: { gt: 0 } },
       include: { orderItem: { select: { unitPrice: true } }, refundAllocations: { select: { quantity: true, refund: { select: { status: true } } } } },
       orderBy: [{ businessDate: "asc" }, { createdAt: "asc" }],
     });
+
+    // A Giftij Brandy refund request represents a product already received and
+    // inspected by the team. Create the internal return records here so the
+    // existing processed-refund webhook can restore the exact inventory later.
+    // Never change stock at request/approval time.
+    if (returns.length === 0) {
+      const orderItems = await tx.orderItem.findMany({
+        where: { orderId: input.orderId },
+        select: { id: true, quantity: true, unitPrice: true },
+        orderBy: { id: "asc" },
+      });
+      if (orderItems.length === 0) throw new Error("This order has no product lines to associate with the refund.");
+      const businessDate = new Date();
+      businessDate.setHours(0, 0, 0, 0);
+      for (const item of orderItems) {
+        await tx.customerReturn.create({
+          data: {
+            orderId: input.orderId,
+            orderItemId: item.id,
+            quantity: item.quantity,
+            restockQuantity: item.quantity,
+            refundStatus: "PENDING",
+            restockOnRefund: true,
+            businessDate,
+            note: "Received and inspected in good condition as part of the refund workflow.",
+            processedById: user.id,
+          },
+        });
+      }
+      returns = await tx.customerReturn.findMany({
+        where: { orderId: input.orderId, refundStatus: "PENDING", restockOnRefund: true, restockQuantity: { gt: 0 } },
+        include: { orderItem: { select: { unitPrice: true } }, refundAllocations: { select: { quantity: true, refund: { select: { status: true } } } } },
+        orderBy: [{ businessDate: "asc" }, { createdAt: "asc" }],
+      });
+    }
     const allocations = allocateRefundToReturnedUnits(amountKobo, returns.map((entry) => ({
       id: entry.id,
       restockQuantity: entry.restockQuantity,
