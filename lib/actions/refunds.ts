@@ -268,8 +268,11 @@ export async function requestRefund(input: {
     return created;
   });
 
+  // A Super Admin's confirmation is the final approval. Submit immediately;
+  // do not leave the refund waiting for a second administrator.
+  const submission = await approveRefund(refund.id);
   revalidatePath(`/admin/orders/${input.orderId}`);
-  return { id: refund.id };
+  return { id: refund.id, status: submission.status };
 }
 
 export async function rejectRefund(refundId: string, reason: string) {
@@ -404,7 +407,6 @@ export async function approveRefund(refundId: string) {
     },
   });
   if (!refund || refund.status !== "PENDING_APPROVAL") throw new Error("This refund is no longer awaiting approval.");
-  if (refund.initiatedById === user.id) throw new Error("A Super Admin cannot approve a refund they requested. Ask another Super Admin to review it.");
   if (!refund.order.paymentReference || refund.order.paymentReference !== refund.transactionReference) throw new Error("The original payment reference no longer matches this order.");
   if (refund.order.status === "REFUNDED" || hasActiveCancellationConflict(refund.order)) {
     throw new Error("This order has a cancellation or refund conflict. Resolve it before approving.");
@@ -418,7 +420,6 @@ export async function approveRefund(refundId: string) {
     await tx.$queryRaw`SELECT "id" FROM "Order" WHERE "id" = ${refund.orderId} FOR UPDATE`;
     const current = await tx.refund.findUniqueOrThrow({ where: { id: refundId } });
     if (current.status !== "PENDING_APPROVAL") throw new Error("This refund was already reviewed. Refresh the order.");
-    if (current.initiatedById === user.id) throw new Error("You cannot approve a refund you requested.");
     const existing = await tx.refund.findMany({ where: { orderId: refund.orderId, status: { in: REFUNDABLE_STATUSES } }, select: { amountKobo: true, status: true } });
     const reserved = existing.reduce((sum, item) => sum + item.amountKobo, 0);
     const completedExternal = await tx.customerReturn.aggregate({ where: { orderId: refund.orderId, refundStatus: "COMPLETED", refundAmount: { not: null }, restockOnRefund: false }, _sum: { refundAmount: true } });
