@@ -86,6 +86,7 @@ export function RefundManagementPanel({
   const [requestBusy, setRequestBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const [paystackSuccess, setPaystackSuccess] = useState<RefundItem | null>(null);
 
   async function openBankDetails(refund: RefundItem) {
     setError(null); setMessage(null); setBankDetailsRefund(refund); setBanks([]);
@@ -175,11 +176,13 @@ export function RefundManagementPanel({
     setError(null);
     try {
       const result = await approveRefund(confirmApproval.id);
-      setMessage(result.status === "REQUIRES_RECONCILIATION"
-        ? "Paystack’s response could not be confirmed. Check the existing refund reference before any retry."
-        : result.status === "PROCESSING"
-          ? "The refund request is with Paystack. Its status will update as Paystack processes it."
+      if (result.status === "PROCESSING") {
+        setPaystackSuccess(confirmApproval);
+      } else {
+        setMessage(result.status === "REQUIRES_RECONCILIATION"
+          ? "Paystack’s response could not be confirmed. Check the existing refund reference before any retry."
           : `Paystack reports this refund as ${STATUS_LABEL[result.status]}.`);
+      }
       setConfirmApproval(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not submit the refund to Paystack.");
@@ -240,12 +243,32 @@ export function RefundManagementPanel({
     }
   }
 
+  if (paystackSuccess) {
+    return (
+      <section className="rounded-2xl bg-white p-6 shadow-soft md:p-10" aria-labelledby="paystack-refund-success">
+        <div className="mx-auto max-w-xl text-center">
+          <div className="mx-auto grid h-16 w-16 place-items-center rounded-full bg-green-100 text-3xl text-green-700" aria-hidden="true">✓</div>
+          <p className="mt-5 text-xs font-semibold uppercase tracking-[0.16em] text-green-700">Paystack submission accepted</p>
+          <h2 id="paystack-refund-success" className="mt-2 font-display text-2xl text-ink">Refund successfully submitted to Paystack</h2>
+          <p className="mt-3 text-sm leading-6 text-ink/65">Paystack has accepted the refund request and is processing it. This does not mean the money has reached the customer yet. Inventory and recognised revenue will update only after Paystack confirms <span className="font-semibold">refund.processed</span>.</p>
+          <div className="mt-6 rounded-xl bg-cream/45 p-4 text-left text-sm">
+            <p className="flex justify-between gap-4"><span className="text-ink/55">Refund amount</span><strong>{naira(paystackSuccess.amountKobo)}</strong></p>
+            <p className="mt-3 break-all"><span className="text-ink/55">Giftij Brandy refund reference</span><br /><span className="font-mono text-xs">{paystackSuccess.reference}</span></p>
+            <p className="mt-3 break-all"><span className="text-ink/55">Original Paystack transaction reference</span><br /><span className="font-mono text-xs">{paymentReference ?? "Unavailable"}</span></p>
+            <p className="mt-3"><span className="text-ink/55">Current status</span><br /><strong>Processing with Paystack</strong></p>
+          </div>
+          <button type="button" onClick={() => { setPaystackSuccess(null); router.refresh(); }} className="mt-6 rounded-xl bg-gold px-5 py-3 text-sm font-semibold text-white">Return to order and refund history</button>
+        </div>
+      </section>
+    );
+  }
+
   return (
     <section className="rounded-2xl bg-white p-5 shadow-soft md:p-6" aria-labelledby="refund-heading">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 id="refund-heading" className="font-display text-lg text-ink">Refunds</h2>
-          <p className="mt-1 max-w-xl text-sm text-ink/55">Refunds use the Giftij Brandy order amount. Record and inspect the returned products in good condition first; only Paystack confirmation completes the refund and restores stock.</p>
+          <p className="mt-1 max-w-xl text-sm text-ink/55">Refunds are submitted against this order’s original Paystack transaction. The refund request records the returned, inspected products; stock is restored only after Paystack confirms the refund is processed.</p>
         </div>
         {canRequest && (
           <button type="button" onClick={openRequest} disabled={!paymentReference || summary.remaining <= 0 || hasReconciliationBlock}
@@ -322,7 +345,7 @@ export function RefundManagementPanel({
             <textarea value={reason} onChange={(e) => setReason(e.target.value)} rows={3} maxLength={500} className="mt-1 w-full rounded-xl border border-cream px-3 py-2 font-normal outline-none focus:ring-2 focus:ring-gold/50" placeholder="Briefly explain why this refund is requested." />
             <span className="mt-1 block text-right text-xs font-normal text-ink/45">{reason.length}/500</span>
           </label>
-          <p className="rounded-xl bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900">Submitting this request does not send money. A different Super Admin must approve it before it is sent to Paystack. The amount must match the inspected, restockable returned quantities.</p>
+          <p className="rounded-xl bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900">Submitting this request does not send money. A different Super Admin must approve it before it is sent to Paystack. The refund is associated with the products on this order. Stock is not changed until Paystack confirms the refund is processed.</p>
           <div className="flex justify-end gap-2 pt-1"><button type="button" onClick={() => setRequestKey("")} className="rounded-xl px-4 py-2 text-sm text-ink/65 hover:bg-cream/50">Cancel</button><button type="submit" disabled={!formValid} className="rounded-xl bg-gold px-4 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50">Review request</button></div>
         </form>
       </Modal>}
