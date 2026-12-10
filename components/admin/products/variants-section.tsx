@@ -330,7 +330,7 @@ function ColorSizeVariantBuilder({
   onStageVariantImage: (color: string, file: File) => void;
 }) {
   const [useColor, setUseColor] = useState(true);
-  const [useSize, setUseSize] = useState(false);
+  const [useSize, setUseSize] = useState(true);
   const [colors, setColors] = useState<string[]>([]);
   const [sizes, setSizes] = useState<string[]>([]);
   const [colorDraft, setColorDraft] = useState("");
@@ -515,6 +515,54 @@ function ColorSizeVariantBuilder({
           onAdd={(v) => addChip("size", v)}
           onRemove={(v) => removeChip("size", v)}
         />
+      )}
+
+      {/* Choose the exact size availability for each color (and see each size's colors by column). */}
+      {useColor && useSize && colors.length > 0 && sizes.length > 0 && (
+        <div className="space-y-2 rounded-xl border border-cream p-3">
+          <div>
+            <label className="font-body text-sm text-ink/70">Available sizes by color</label>
+            <p className="text-[11px] text-ink/40 font-body mt-1">
+              Tick only the combinations you actually stock. Each color can have different sizes.
+            </p>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm font-body">
+              <thead>
+                <tr>
+                  <th className="text-left py-2 pr-3 text-ink/60 font-medium">Color</th>
+                  {sizes.map((size) => <th key={size} className="px-2 py-2 text-center text-ink/60 font-medium">{size}</th>)}
+                </tr>
+              </thead>
+              <tbody>
+                {colors.map((color) => (
+                  <tr key={color} className="border-t border-cream">
+                    <td className="py-2 pr-3 text-ink">{color}</td>
+                    {sizes.map((size) => {
+                      const comboValue = `${color} / ${size}`;
+                      return (
+                        <td key={size} className="px-2 py-2 text-center">
+                          <input
+                            type="checkbox"
+                            aria-label={`${color}, size ${size}`}
+                            checked={!excludedCombos.has(comboValue)}
+                            onChange={(e) => setExcludedCombos((prev) => {
+                              const next = new Map(prev);
+                              if (e.target.checked) next.delete(comboValue);
+                              else next.set(comboValue, { color, size });
+                              return next;
+                            })}
+                            className="h-4 w-4 accent-amber-600"
+                          />
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
       )}
 
       {/* One photo PER COLOUR, not per combination — "Yellow" gets one
